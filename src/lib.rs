@@ -320,6 +320,10 @@ fn exceptions_module(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add(intern!(py, "BodyError"), py.get_type::<BodyError>())?;
     m.add(intern!(py, "BuilderError"), py.get_type::<BuilderError>())?;
     m.add(
+        intern!(py, "Http2ValidationError"),
+        py.get_type::<Http2ValidationError>(),
+    )?;
+    m.add(
         intern!(py, "ConnectionError"),
         py.get_type::<ConnectionError>(),
     )?;
