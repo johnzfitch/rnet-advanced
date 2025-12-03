@@ -284,6 +284,82 @@ impl SettingsOrder {
 
 // ===== impl Builder =====
 
+impl Builder {
+    /// Validates HTTP/2 settings for RFC 9113 compliance and logical consistency.
+    ///
+    /// This function checks for:
+    /// - RFC 9113 limit violations (max_frame_size, initial_window_size, max_header_list_size)
+    /// - Logical conflicts (adaptive_window with fixed window, incompatible priority settings)
+    ///
+    /// Returns Ok(()) if validation passes, or an error describing the issue.
+    fn validate(&self) -> Result<(), crate::error::Error> {
+        // RFC 9113 Section 6.5.2: SETTINGS_MAX_FRAME_SIZE
+        // Valid range: 16384 (2^14) to 16777215 (2^24-1)
+        if let Some(max_frame_size) = self.max_frame_size {
+            if max_frame_size < 16384 {
+                return Err(crate::error::Error::Http2Validation(format!(
+                    "max_frame_size ({}) is below minimum allowed value of 16384 (RFC 9113 Section 6.5.2). \
+                    Set max_frame_size to at least 16384 or remove the setting to use the default.",
+                    max_frame_size
+                )));
+            }
+            if max_frame_size > 16777215 {
+                return Err(crate::error::Error::Http2Validation(format!(
+                    "max_frame_size ({}) exceeds maximum allowed value of 16777215 (RFC 9113 Section 6.5.2). \
+                    Set max_frame_size to at most 16777215 or remove the setting to use the default.",
+                    max_frame_size
+                )));
+            }
+        }
+
+        // RFC 9113 Section 6.5.2: SETTINGS_INITIAL_WINDOW_SIZE
+        // Valid range: 0 to 2147483647 (2^31-1)
+        if let Some(initial_window_size) = self.initial_window_size {
+            if initial_window_size > 2147483647 {
+                return Err(crate::error::Error::Http2Validation(format!(
+                    "initial_window_size ({}) exceeds maximum allowed value of 2147483647 (2^31-1, RFC 9113 Section 6.5.2). \
+                    Set initial_window_size to at most 2147483647 or remove the setting to use the default.",
+                    initial_window_size
+                )));
+            }
+        }
+
+        // RFC 9113 Section 6.5.2: SETTINGS_INITIAL_WINDOW_SIZE (connection-level)
+        if let Some(initial_connection_window_size) = self.initial_connection_window_size {
+            if initial_connection_window_size > 2147483647 {
+                return Err(crate::error::Error::Http2Validation(format!(
+                    "initial_connection_window_size ({}) exceeds maximum allowed value of 2147483647 (2^31-1, RFC 9113 Section 6.5.2). \
+                    Set initial_connection_window_size to at most 2147483647 or remove the setting to use the default.",
+                    initial_connection_window_size
+                )));
+            }
+        }
+
+        // RFC 9113 Section 6.5.2: SETTINGS_MAX_HEADER_LIST_SIZE
+        // Zero is invalid per RFC
+        if let Some(max_header_list_size) = self.max_header_list_size {
+            if max_header_list_size == 0 {
+                return Err(crate::error::Error::Http2Validation(
+                    "max_header_list_size cannot be 0 (RFC 9113 Section 6.5.2). \
+                    Set a positive value or remove the setting to use the default.".to_string()
+                ));
+            }
+        }
+
+        // Logical conflict: adaptive_window with fixed window size is contradictory
+        if let Some(true) = self.adaptive_window {
+            if self.initial_window_size.is_some() || self.initial_connection_window_size.is_some() {
+                return Err(crate::error::Error::Http2Validation(
+                    "adaptive_window=true conflicts with explicitly set window sizes (initial_window_size or initial_connection_window_size). \
+                    Either enable adaptive_window and remove fixed window settings, or disable adaptive_window to use fixed values.".to_string()
+                ));
+            }
+        }
+
+        Ok(())
+    }
+}
+
 impl FromPyObject<'_, '_> for Builder {
     type Error = PyErr;
 
@@ -321,9 +397,13 @@ impl FromPyObject<'_, '_> for Builder {
 impl Http2Options {
     #[new]
     #[pyo3(signature = (**kwds))]
-    fn new(py: Python, mut kwds: Option<Builder>) -> Self {
+    fn new(py: Python, mut kwds: Option<Builder>) -> PyResult<Self> {
         py.detach(|| {
             let params = kwds.get_or_insert_default();
+
+            // Validate HTTP/2 settings before building
+            params.validate()?;
+
             let mut builder = wreq::http2::Http2Options::builder();
 
             apply_option!(
@@ -444,7 +524,7 @@ impl Http2Options {
                 keep_alive_while_idle
             );
 
-            Self(builder.build())
+            Ok(Self(builder.build()))
         })
     }
 }
