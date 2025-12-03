@@ -1,3 +1,77 @@
+//! # Streaming Body Operations
+//!
+//! This module provides streaming support for HTTP response bodies with enhanced
+//! error handling and progress tracking.
+//!
+//! ## Error Scenarios
+//!
+//! The streaming implementation differentiates between several error conditions:
+//!
+//! ### 1. Normal End of Stream (EOF)
+//! - **Condition**: All response data has been successfully read
+//! - **Behavior**: Raises `StopIteration` (sync) or `StopAsyncIteration` (async)
+//! - **Example**: Reading a 1KB file completes successfully
+//! - **Recovery**: No recovery needed - this is normal completion
+//!
+//! ### 2. Timeout Error
+//! - **Condition**: Stream reading exceeded configured timeout
+//! - **Behavior**: Raises `TimeoutError` with transfer progress
+//! - **Example**: "Stream timeout error (transferred 5120 of 10240 bytes, 50% complete)"
+//! - **Recovery**: Can retry with larger timeout or resume from last position if supported
+//!
+//! ### 3. Connection Lost
+//! - **Condition**: Network connection dropped mid-transfer
+//! - **Behavior**: Raises `ConnectionResetError` with bytes transferred
+//! - **Example**: "Stream connection lost error (transferred 3456 bytes)"
+//! - **Recovery**: Can attempt to resume transfer using HTTP Range headers
+//!
+//! ### 4. Decoding Error
+//! - **Condition**: Failed to decode/decompress stream data
+//! - **Behavior**: Raises `DecodingError` with progress information
+//! - **Example**: Invalid gzip compression in the stream
+//! - **Recovery**: No recovery - data is corrupted. May need to re-request without compression
+//!
+//! ### 5. Generic Body Read Error
+//! - **Condition**: Any other error during body reading
+//! - **Behavior**: Raises `BodyError` with context
+//! - **Example**: Protocol errors, malformed chunks, etc.
+//! - **Recovery**: Depends on specific error - may need to re-request
+//!
+//! ## Progress Tracking
+//!
+//! All errors include:
+//! - **bytes_transferred**: How many bytes were successfully read before failure
+//! - **expected_bytes**: Total expected bytes (from Content-Length header, if available)
+//! - **percentage**: Completion percentage (if expected_bytes is known)
+//!
+//! This information enables:
+//! - Partial data recovery (if application buffered the data)
+//! - Resume capability using HTTP Range requests
+//! - Progress monitoring and retry logic
+//! - Better user feedback about download state
+//!
+//! ## Example Usage
+//!
+//! ```python
+//! import rnet
+//!
+//! try:
+//!     response = await client.get("https://example.com/large-file.zip")
+//!     async for chunk in response.stream():
+//!         # Process chunk
+//!         pass
+//! except rnet.TimeoutError as e:
+//!     # Error message includes: "transferred X of Y bytes, Z% complete"
+//!     print(f"Download timed out: {e}")
+//!     # Can attempt resume with Range header
+//! except rnet.ConnectionResetError as e:
+//!     print(f"Connection lost: {e}")
+//!     # Can retry or resume
+//! except rnet.DecodingError as e:
+//!     print(f"Data corruption: {e}")
+//!     # Need to re-request
+//! ```
+
 use std::{
     future,
     pin::Pin,
@@ -16,7 +90,7 @@ use pyo3::{
 };
 use tokio::sync::Mutex;
 
-use crate::{buffer::PyBuffer, error::Error};
+use crate::{buffer::PyBuffer, error::{Error, StreamErrorContext, StreamErrorKind}};
 
 type BoxedStream<T> = Pin<Box<dyn Stream<Item = T> + Send + 'static>>;
 
@@ -26,15 +100,23 @@ pub enum PyStream {
     Async(BoxedStream<Py<PyAny>>),
 }
 
-/// A bytes stream response.
+/// A bytes stream response with transfer tracking.
 #[pyclass(subclass)]
-pub struct Streamer(Arc<Mutex<Option<BoxedStream<wreq::Result<Bytes>>>>>);
+pub struct Streamer {
+    stream: Arc<Mutex<Option<BoxedStream<wreq::Result<Bytes>>>>>,
+    /// Total bytes transferred so far
+    bytes_transferred: Arc<Mutex<u64>>,
+    /// Expected total bytes (from Content-Length, if known)
+    expected_bytes: Option<u64>,
+}
 
 async fn anext(
-    streamer: Arc<Mutex<Option<BoxedStream<wreq::Result<Bytes>>>>>,
+    stream: Arc<Mutex<Option<BoxedStream<wreq::Result<Bytes>>>>>,
+    bytes_transferred: Arc<Mutex<u64>>,
+    expected_bytes: Option<u64>,
     error: fn() -> Error,
 ) -> PyResult<PyBuffer> {
-    let val = streamer
+    let val = stream
         .lock()
         .await
         .as_mut()
@@ -42,19 +124,49 @@ async fn anext(
         .try_next()
         .await;
 
-    val.map_err(Error::Library)?
-        .map(PyBuffer::from)
-        .ok_or_else(error)
-        .map_err(Into::into)
+    match val {
+        Ok(Some(bytes)) => {
+            // Update bytes transferred counter
+            let byte_count = bytes.len() as u64;
+            *bytes_transferred.lock().await += byte_count;
+            Ok(PyBuffer::from(bytes))
+        }
+        Ok(None) => {
+            // Normal end of stream - raise StopIteration/StopAsyncIteration
+            Err(error().into())
+        }
+        Err(err) => {
+            // Stream error with context
+            let transferred = *bytes_transferred.lock().await;
+            let kind = StreamErrorKind::from_wreq_error(&err);
+            let context = StreamErrorContext::new(kind, transferred, expected_bytes);
+            Err(Error::StreamError {
+                context,
+                source: Box::new(err),
+            }
+            .into())
+        }
+    }
 }
 
 // ===== impl Streamer =====
 
 impl Streamer {
     /// Create a new [`Streamer`] instance.
+    ///
+    /// # Arguments
+    /// * `stream` - The bytes stream to wrap
+    /// * `expected_bytes` - Optional expected total bytes from Content-Length header
     #[inline]
-    pub fn new(stream: impl Stream<Item = wreq::Result<Bytes>> + Send + 'static) -> Streamer {
-        Streamer(Arc::new(Mutex::new(Some(stream.boxed()))))
+    pub fn new(
+        stream: impl Stream<Item = wreq::Result<Bytes>> + Send + 'static,
+        expected_bytes: Option<u64>,
+    ) -> Streamer {
+        Streamer {
+            stream: Arc::new(Mutex::new(Some(stream.boxed()))),
+            bytes_transferred: Arc::new(Mutex::new(0)),
+            expected_bytes,
+        }
     }
 }
 
@@ -73,8 +185,12 @@ impl Streamer {
     #[inline]
     fn __next__(&mut self, py: Python) -> PyResult<PyBuffer> {
         py.detach(|| {
-            pyo3_async_runtimes::tokio::get_runtime()
-                .block_on(anext(self.0.clone(), || Error::StopIteration))
+            pyo3_async_runtimes::tokio::get_runtime().block_on(anext(
+                self.stream.clone(),
+                self.bytes_transferred.clone(),
+                self.expected_bytes,
+                || Error::StopIteration,
+            ))
         })
     }
 
@@ -82,7 +198,12 @@ impl Streamer {
     fn __anext__<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         pyo3_async_runtimes::tokio::future_into_py(
             py,
-            anext(self.0.clone(), || Error::StopAsyncIteration),
+            anext(
+                self.stream.clone(),
+                self.bytes_transferred.clone(),
+                self.expected_bytes,
+                || Error::StopAsyncIteration,
+            ),
         )
     }
 
@@ -105,7 +226,7 @@ impl Streamer {
         _exc_value: &Bound<'py, PyAny>,
         _traceback: &Bound<'py, PyAny>,
     ) {
-        py.detach(|| self.0.blocking_lock().take());
+        py.detach(|| self.stream.blocking_lock().take());
     }
 
     #[inline]
@@ -116,7 +237,7 @@ impl Streamer {
         _exc_value: &Bound<'py, PyAny>,
         _traceback: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let this = self.0.clone();
+        let this = self.stream.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             this.lock()
                 .await

@@ -206,10 +206,11 @@ impl Response {
 
     /// Get the response into a `Stream` of `Bytes` from the body.
     pub fn stream(&self) -> PyResult<Streamer> {
+        let expected_bytes = self.content_length;
         self.clone()
             .stream_response()
             .map(wreq::Response::bytes_stream)
-            .map(Streamer::new)
+            .map(|s| Streamer::new(s, expected_bytes))
             .map_err(Into::into)
     }
 
