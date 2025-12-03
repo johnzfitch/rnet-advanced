@@ -21,6 +21,7 @@ mod header;
 mod http;
 mod http1;
 mod http2;
+mod metrics;
 mod proxy;
 mod tls;
 
@@ -47,6 +48,7 @@ use self::{
         Http2Options, Priorities, Priority, PseudoId, PseudoOrder, SettingId, SettingsOrder,
         StreamDependency, StreamId,
     },
+    metrics::PoolMetrics,
     proxy::Proxy,
     tls::{
         AlpnProtocol, AlpsProtocol, CertStore, CertificateCompressionAlgorithm, ExtensionType,
@@ -184,6 +186,7 @@ fn rnet(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Proxy>()?;
     m.add_class::<Method>()?;
     m.add_class::<Version>()?;
+    m.add_class::<PoolMetrics>()?;
 
     m.add_function(wrap_pyfunction!(get, m)?)?;
     m.add_function(wrap_pyfunction!(post, m)?)?;

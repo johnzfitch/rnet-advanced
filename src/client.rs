@@ -7,6 +7,7 @@ mod query;
 
 use std::{fmt, net::IpAddr, sync::Arc, time::Duration};
 
+use crate::metrics::{MetricsInner, PoolMetrics};
 use pyo3::{IntoPyObjectExt, prelude::*, pybacked::PyBackedStr};
 use req::{Request, WebSocketRequest};
 use wreq::{
@@ -166,6 +167,46 @@ struct Builder {
     zstd: Option<bool>,
 }
 
+impl Builder {
+    /// Validates client configuration for HTTP version conflicts.
+    ///
+    /// This function checks for:
+    /// - HTTP version conflicts (http1_only with http2_options, http2_only with http1_options)
+    ///
+    /// Returns Ok(()) if validation passes, or an error describing the issue.
+    fn validate(&self) -> Result<(), crate::error::Error> {
+        // Check for http1_only with http2_options conflict
+        if let Some(true) = self.http1_only {
+            if self.http2_options.is_some() {
+                return Err(crate::error::Error::Http2Validation(
+                    "http1_only=true conflicts with http2_options being set. \
+                    Either remove http1_only to allow HTTP/2, or remove http2_options.".to_string()
+                ));
+            }
+        }
+
+        // Check for http2_only with http1_options conflict
+        if let Some(true) = self.http2_only {
+            if self.http1_options.is_some() {
+                return Err(crate::error::Error::Http2Validation(
+                    "http2_only=true conflicts with http1_options being set. \
+                    Either remove http2_only to allow HTTP/1, or remove http1_options.".to_string()
+                ));
+            }
+        }
+
+        // Check for both http1_only and http2_only being true
+        if let (Some(true), Some(true)) = (self.http1_only, self.http2_only) {
+            return Err(crate::error::Error::Http2Validation(
+                "http1_only and http2_only cannot both be true. \
+                Choose either HTTP/1 only, HTTP/2 only, or allow both (default).".to_string()
+            ));
+        }
+
+        Ok(())
+    }
+}
+
 impl FromPyObject<'_, '_> for Builder {
     type Error = PyErr;
 
@@ -229,9 +270,21 @@ impl FromPyObject<'_, '_> for Builder {
 }
 
 /// A client for making HTTP requests.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 #[pyclass(subclass, frozen)]
-pub struct Client(wreq::Client);
+pub struct Client {
+    inner: wreq::Client,
+    metrics: Arc<MetricsInner>,
+}
+
+impl Default for Client {
+    fn default() -> Self {
+        Self {
+            inner: wreq::Client::default(),
+            metrics: Arc::new(MetricsInner::new()),
+        }
+    }
+}
 
 /// A blocking client for making HTTP requests.
 #[pyclass(name = "Client", subclass, frozen)]
@@ -247,6 +300,10 @@ impl Client {
     fn new(py: Python, mut kwds: Option<Builder>) -> PyResult<Client> {
         py.detach(|| {
             let params = kwds.get_or_insert_default();
+
+            // Validate client configuration for HTTP version conflicts
+            params.validate()?;
+
             let mut builder = wreq::Client::builder();
 
             // Emulation options.
@@ -469,7 +526,10 @@ impl Client {
 
             builder
                 .build()
-                .map(Client)
+                .map(|inner| Client {
+                    inner,
+                    metrics: Arc::new(MetricsInner::new()),
+                })
                 .map_err(Error::Library)
                 .map_err(Into::into)
         })
@@ -586,7 +646,7 @@ impl Client {
     ) -> PyResult<Bound<'py, PyAny>> {
         pyo3_async_runtimes::tokio::future_into_py(
             py,
-            execute_request(self.clone().0, method, url, kwds),
+            execute_request(self.clone().inner, method, url, kwds),
         )
     }
 
@@ -601,8 +661,67 @@ impl Client {
     ) -> PyResult<Bound<'py, PyAny>> {
         pyo3_async_runtimes::tokio::future_into_py(
             py,
-            execute_websocket_request(self.clone().0, url, kwds),
+            execute_websocket_request(self.clone().inner, url, kwds),
         )
+    }
+
+    /// Get connection pool metrics.
+    ///
+    /// Returns a snapshot of current request metrics including:
+    /// - Total requests initiated
+    /// - Completed requests
+    /// - Failed requests
+    /// - In-flight requests
+    ///
+    /// # Important Notes
+    ///
+    /// These metrics track **requests**, not underlying TCP connections.
+    /// The wreq/hyper connection pool manages connections internally and
+    /// does not expose connection-level statistics such as:
+    /// - Active connection count
+    /// - Idle connection count
+    /// - Pool hit/miss rates
+    /// - Per-host connection statistics
+    ///
+    /// For detailed connection monitoring, consider:
+    /// - Using tower middleware for service-level metrics
+    /// - Enabling debug logging (RUST_LOG=wreq=debug)
+    /// - Monitoring at the OS level (netstat, ss, etc.)
+    ///
+    /// # Example
+    ///
+    /// ```python
+    /// client = Client()
+    ///
+    /// # Make requests
+    /// for i in range(10):
+    ///     response = await client.get(f"https://example.com/item/{i}")
+    ///
+    /// # Check metrics
+    /// metrics = client.pool_metrics()
+    /// print(f"Total: {metrics.total_requests}")
+    /// print(f"Success: {metrics.completed_requests}")
+    /// print(f"In-flight: {metrics.in_flight_requests}")
+    ///
+    /// if rate := metrics.success_rate():
+    ///     print(f"Success rate: {rate:.2f}%")
+    /// ```
+    pub fn pool_metrics(&self) -> PoolMetrics {
+        self.metrics.snapshot()
+    }
+}
+
+impl Client {
+    /// Get a reference to the inner wreq::Client
+    #[allow(dead_code)]
+    pub(crate) fn inner(&self) -> &wreq::Client {
+        &self.inner
+    }
+
+    /// Get a reference to the metrics (for internal use)
+    #[allow(dead_code)]
+    pub(crate) fn metrics(&self) -> &Arc<MetricsInner> {
+        &self.metrics
     }
 }
 
@@ -727,7 +846,7 @@ impl BlockingClient {
     ) -> PyResult<BlockingResponse> {
         py.detach(|| {
             pyo3_async_runtimes::tokio::get_runtime()
-                .block_on(execute_request(self.0.clone().0, method, url, kwds))
+                .block_on(execute_request(self.0.clone().inner, method, url, kwds))
                 .map(Into::into)
         })
     }
@@ -742,8 +861,31 @@ impl BlockingClient {
     ) -> PyResult<BlockingWebSocket> {
         py.detach(|| {
             pyo3_async_runtimes::tokio::get_runtime()
-                .block_on(execute_websocket_request(self.0.clone().0, url, kwds))
+                .block_on(execute_websocket_request(self.0.clone().inner, url, kwds))
                 .map(Into::into)
         })
+    }
+
+    /// Get connection pool metrics.
+    ///
+    /// Returns a snapshot of current request metrics. See `Client.pool_metrics()`
+    /// for detailed documentation about metrics and limitations.
+    ///
+    /// # Example
+    ///
+    /// ```python
+    /// client = Client()
+    ///
+    /// # Make requests
+    /// for i in range(10):
+    ///     response = client.get(f"https://example.com/item/{i}")
+    ///
+    /// # Check metrics
+    /// metrics = client.pool_metrics()
+    /// print(f"Total: {metrics.total_requests}")
+    /// print(f"Success rate: {metrics.success_rate():.2f}%")
+    /// ```
+    pub fn pool_metrics(&self) -> PoolMetrics {
+        self.0.pool_metrics()
     }
 }

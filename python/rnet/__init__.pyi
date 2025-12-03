@@ -157,6 +157,100 @@ class Part:
         """
         ...
 
+@final
+class PoolMetrics:
+    r"""
+    Connection pool metrics snapshot.
+
+    Provides request-level metrics tracked by the Client. Note that these
+    metrics track requests, not underlying TCP connections, as the wreq/hyper
+    connection pool internals are not exposed.
+
+    # Attributes
+
+    - `total_requests` - Total number of requests initiated since client creation
+    - `completed_requests` - Number of requests that completed successfully
+    - `failed_requests` - Number of requests that failed with an error
+    - `in_flight_requests` - Number of requests currently in progress
+
+    # Unavailable Metrics
+
+    The following connection-level metrics are NOT available because
+    wreq/hyper's connection pool is internal:
+    - Active connection count
+    - Idle connection count
+    - Pool hit rate (reused vs new connections)
+    - Per-host connection statistics
+    - Connection establishment times
+
+    For detailed connection monitoring, consider:
+    - Using tower middleware for service-level metrics
+    - Enabling debug logging (RUST_LOG=wreq=debug)
+    - Monitoring at the OS level (netstat, ss, etc.)
+
+    # Example
+
+    ```python
+    client = Client()
+    # Make some requests
+    for i in range(10):
+        response = await client.get(f"https://example.com/item/{i}")
+
+    # Check metrics
+    metrics = client.pool_metrics()
+    print(f"Total: {metrics.total_requests}")
+    print(f"Success: {metrics.completed_requests}")
+    print(f"In-flight: {metrics.in_flight_requests}")
+
+    if rate := metrics.success_rate():
+        print(f"Success rate: {rate:.2f}%")
+    ```
+    """
+
+    total_requests: int
+    r"""Total number of requests initiated since client creation"""
+
+    completed_requests: int
+    r"""Number of requests that completed successfully"""
+
+    failed_requests: int
+    r"""Number of requests that failed with an error"""
+
+    in_flight_requests: int
+    r"""Number of requests currently in progress"""
+
+    def success_rate(self) -> Optional[float]:
+        r"""
+        Get success rate as a percentage (0-100).
+
+        Returns None if no requests have been initiated.
+
+        # Example
+
+        ```python
+        metrics = client.pool_metrics()
+        if rate := metrics.success_rate():
+            print(f"Success rate: {rate:.2f}%")
+        ```
+        """
+        ...
+
+    def failure_rate(self) -> Optional[float]:
+        r"""
+        Get failure rate as a percentage (0-100).
+
+        Returns None if no requests have been initiated.
+
+        # Example
+
+        ```python
+        metrics = client.pool_metrics()
+        if rate := metrics.failure_rate():
+            print(f"Failure rate: {rate:.2f}%")
+        ```
+        """
+        ...
+
 class ProxyParams(TypedDict):
     username: NotRequired[str]
     r"""Username for proxy authentication."""
@@ -1357,6 +1451,58 @@ class Client:
         asyncio.run(main())
         ```
         """
+
+    def pool_metrics(self) -> PoolMetrics:
+        r"""
+        Get connection pool metrics.
+
+        Returns a snapshot of current request metrics including:
+        - Total requests initiated
+        - Completed requests
+        - Failed requests
+        - In-flight requests
+
+        # Important Notes
+
+        These metrics track **requests**, not underlying TCP connections.
+        The wreq/hyper connection pool manages connections internally and
+        does not expose connection-level statistics such as:
+        - Active connection count
+        - Idle connection count
+        - Pool hit/miss rates
+        - Per-host connection statistics
+
+        For detailed connection monitoring, consider:
+        - Using tower middleware for service-level metrics
+        - Enabling debug logging (RUST_LOG=wreq=debug)
+        - Monitoring at the OS level (netstat, ss, etc.)
+
+        # Examples
+
+        ```python
+        import rnet
+        import asyncio
+
+        async def main():
+            client = rnet.Client()
+
+            # Make requests
+            for i in range(10):
+                response = await client.get(f"https://httpbin.io/get?item={i}")
+
+            # Check metrics
+            metrics = client.pool_metrics()
+            print(f"Total: {metrics.total_requests}")
+            print(f"Success: {metrics.completed_requests}")
+            print(f"In-flight: {metrics.in_flight_requests}")
+
+            if rate := metrics.success_rate():
+                print(f"Success rate: {rate:.2f}%")
+
+        asyncio.run(main())
+        ```
+        """
+        ...
 
 async def delete(
     url: str,
